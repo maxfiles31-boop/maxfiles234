@@ -1,144 +1,158 @@
 
 const express = require("express");
 const cors = require("cors");
-const bcrypt = require("bcryptjs");
-const jwt = require("jsonwebtoken");
+const helmet = require("helmet");
 const cookieParser = require("cookie-parser");
-const { Pool } = require("pg");
+const jwt = require("jsonwebtoken");
+const dotenv = require("dotenv");
+const multer = require("multer");
+const fs = require("fs");
+const path = require("path");
 const crypto = require("crypto");
-require("dotenv").config();
+const { pipeline } = require("stream/promises");
+const { Storage } = require("megajs");
+
+dotenv.config();
 
 const app = express();
+const PORT = process.env.PORT || 3000;
 
-app.use(express.json({ limit: "2mb" }));
-app.use(cookieParser());
+// ---------- SETTINGS ----------
 
-const allowedOrigins = (process.env.ALLOWED_ORIGIN || "")
+const DATA_DIR = path.join(__dirname, "data");
+const DATA_FILE = path.join(DATA_DIR, "files.json");
+const TEMP_DIR = "/tmp/maxfiles-uploads";
+
+fs.mkdirSync(DATA_DIR, { recursive: true });
+fs.mkdirSync(TEMP_DIR, { recursive: true });
+
+if (!process.env.JWT_SECRET) {
+  throw new Error("JWT_SECRET is missing");
+}
+
+if (!process.env.ADMIN_EMAIL || !process.env.ADMIN_PASSWORD) {
+  throw new Error("Admin credentials are missing");
+}
+
+const allowedOrigins = (process.env.FRONTEND_ORIGIN || "")
   .split(",")
   .map(x => x.trim())
   .filter(Boolean);
 
+app.use(helmet());
+
 app.use(cors({
-  origin: function (origin, callback) {
+  origin(origin, callback) {
     if (!origin || allowedOrigins.includes(origin)) {
       return callback(null, true);
     }
-    return callback(new Error("Origin not allowed"));
+    callback(new Error("Origin not allowed"));
   },
   credentials: true
 }));
 
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: process.env.DATABASE_URL
-    ? { rejectUnauthorized: false }
-    : false
-});
+app.use(express.json({ limit: "2mb" }));
+app.use(cookieParser());
 
-const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET;
-const ADMIN_EMAIL = process.env.ADMIN_EMAIL;
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
+// ---------- JSON DATABASE ----------
 
-function sendError(res, status, message) {
-  return res.status(status).json({ error: message });
+let files = [];
+
+function loadFiles() {
+  try {
+    if (fs.existsSync(DATA_FILE)) {
+      const data = JSON.parse(fs.readFileSync(DATA_FILE, "utf8"));
+      files = Array.isArray(data) ? data : [];
+    }
+  } catch (error) {
+    console.error("JSON load error:", error.message);
+    files = [];
+  }
 }
 
-function makeFile(row) {
-  return {
-    ...(row.data || {}),
-    id: row.id,
-    share_token: row.share_token
-  };
+function saveFiles() {
+  const tempFile = DATA_FILE + ".tmp";
+  fs.writeFileSync(tempFile, JSON.stringify(files, null, 2));
+  fs.renameSync(tempFile, DATA_FILE);
 }
 
-async function initDatabase() {
-  await pool.query(`
-    CREATE TABLE IF NOT EXISTS files (
-      id BIGSERIAL PRIMARY KEY,
-      share_token TEXT UNIQUE NOT NULL,
-      data JSONB NOT NULL DEFAULT '{}'::jsonb,
-      created_at TIMESTAMPTZ DEFAULT NOW()
-    )
-  `);
+loadFiles();
+
+// ---------- HELPERS ----------
+
+function safeName(name) {
+  return path.basename(String(name || "file"))
+    .replace(/[<>:"/\\|?*\x00-\x1F]/g, "_")
+    .slice(0, 200);
 }
+
+function validMegaLink(url) {
+  try {
+    const u = new URL(url);
+    return (
+      u.protocol === "https:" &&
+      ["mega.nz", "mega.io"].includes(u.hostname) &&
+      /^\/(file|folder)\//.test(u.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function publicFile(f) {
+  const { mega_file_id, ...safe } = f;
+  return safe;
+}
+
+// ---------- ADMIN AUTH ----------
 
 function makeToken() {
-  return crypto.randomBytes(18).toString("hex");
+  return jwt.sign(
+    { email: process.env.ADMIN_EMAIL },
+    process.env.JWT_SECRET,
+    { expiresIn: "7d" }
+  );
 }
 
 function auth(req, res, next) {
   const token = req.cookies.maxfiles_session;
 
   if (!token) {
-    return sendError(res, 401, "Unauthorized");
+    return res.status(401).json({ error: "Unauthorized" });
   }
 
   try {
-    req.admin = jwt.verify(token, JWT_SECRET);
+    req.admin = jwt.verify(token, process.env.JWT_SECRET);
     next();
   } catch {
-    return sendError(res, 401, "Session expired");
+    res.status(401).json({ error: "Session expired" });
   }
 }
 
-function validMegaLinks(links) {
-  if (!Array.isArray(links) || links.length === 0) return false;
+app.post("/api/admin/login", (req, res) => {
+  const { email, password } = req.body || {};
 
-  return links.every(link =>
-    link &&
-    link.provider === "MEGA" &&
-    typeof link.source_url === "string" &&
-    /^https:\/\/mega\.(nz|io)\/(file|folder)\//i.test(link.source_url)
-  );
-}
-
-app.get("/", (req, res) => {
-  res.send("MaxFiles Backend API is running!");
-});
-
-app.get("/api/health", (req, res) => {
-  res.json({ success: true, message: "MaxFiles API is working" });
-});
-
-/* ADMIN LOGIN */
-app.post("/api/admin/login", async (req, res) => {
-  try {
-    const { email, password } = req.body || {};
-
-    if (
-      email !== ADMIN_EMAIL ||
-      typeof password !== "string" ||
-      password !== ADMIN_PASSWORD
-    ) {
-      return sendError(res, 401, "Invalid email or password");
-    }
-
-    const token = jwt.sign(
-      { email: ADMIN_EMAIL },
-      JWT_SECRET,
-      { expiresIn: "7d" }
-    );
-
-    res.cookie("maxfiles_session", token, {
-      httpOnly: true,
-      secure: true,
-      sameSite: "none",
-      maxAge: 7 * 24 * 60 * 60 * 1000
-    });
-
-    res.json({ success: true, email: ADMIN_EMAIL });
-  } catch (err) {
-    sendError(res, 500, "Login failed");
+  if (
+    email !== process.env.ADMIN_EMAIL ||
+    password !== process.env.ADMIN_PASSWORD
+  ) {
+    return res.status(401).json({ error: "Invalid login details" });
   }
+
+  res.cookie("maxfiles_session", makeToken(), {
+    httpOnly: true,
+    secure: true,
+    sameSite: "none",
+    maxAge: 7 * 24 * 60 * 60 * 1000
+  });
+
+  res.json({ email: process.env.ADMIN_EMAIL });
 });
 
-/* CHECK ADMIN SESSION */
 app.get("/api/admin/me", auth, (req, res) => {
   res.json({ email: req.admin.email });
 });
 
-/* ADMIN LOGOUT */
 app.post("/api/admin/logout", auth, (req, res) => {
   res.clearCookie("maxfiles_session", {
     httpOnly: true,
@@ -149,216 +163,261 @@ app.post("/api/admin/logout", auth, (req, res) => {
   res.json({ success: true });
 });
 
-/* DASHBOARD */
-app.get("/api/admin/dashboard", auth, async (req, res) => {
-  try {
-    const result = await pool.query(
-      "SELECT id, share_token, data FROM files ORDER BY id DESC"
-    );
+// ---------- MEGA CONNECTION ----------
 
-    const files = result.rows.map(makeFile);
-
-    res.json({
-      total_files: files.length,
-      storage_records: files.length,
-      connected: 1,
-      success: files.filter(f => f.upload_status === "completed").length,
-      failed: files.filter(f => f.upload_status === "failed").length,
-      recent: files.slice(0, 5)
-    });
-  } catch (err) {
-    sendError(res, 500, "Dashboard error");
-  }
-});
-
-/* STORAGE STATUS */
-app.get("/api/admin/storage", auth, (req, res) => {
-  res.json([
-    {
-      provider: "MEGA",
-      status: "link",
-      note: "MEGA share links are saved by MaxFiles."
-    }
-  ]);
-});
-
-/* GET ALL FILES */
-app.get("/api/admin/files", auth, async (req, res) => {
-  try {
-    const result = await pool.query(
-      "SELECT id, share_token, data FROM files ORDER BY id DESC"
-    );
-
-    res.json(result.rows.map(makeFile));
-  } catch (err) {
-    sendError(res, 500, "Could not load files");
-  }
-});
-
-/* ADD FILE */
-app.post("/api/admin/files", auth, async (req, res) => {
-  try {
-    const b = req.body || {};
-
-    if (!b.file_name || !String(b.file_name).trim()) {
-      return sendError(res, 400, "File name is required");
-    }
-
-    if (!Number.isFinite(Number(b.file_size)) || Number(b.file_size) <= 0) {
-      return sendError(res, 400, "Valid file size is required");
-    }
-
-    if (!validMegaLinks(b.links)) {
-      return sendError(res, 400, "Valid MEGA link is required");
-    }
-
-    const shareToken = makeToken();
-
-    const data = {
-      file_name: String(b.file_name).trim(),
-      file_size: Number(b.file_size),
-      file_type: b.file_type || "application/octet-stream",
-      file_format: b.file_format || "",
-      links: b.links,
-      storage_provider: "MEGA",
-      description: b.description || "",
-      category: b.category || "",
-      series: b.series || "",
-      sub_category: b.sub_category || "",
-      language: b.language || "",
-      quality: b.quality || "",
-      season: b.season || "",
-      episode: b.episode || "",
-      season_zip: Boolean(b.season_zip),
-      upload_status: "completed",
-      created_at: b.created_at || new Date().toISOString()
-    };
-
-    const result = await pool.query(
-      `INSERT INTO files (share_token, data)
-       VALUES ($1, $2)
-       RETURNING id, share_token, data`,
-      [shareToken, data]
-    );
-
-    res.status(201).json(makeFile(result.rows[0]));
-  } catch (err) {
-    sendError(res, 500, "Could not save file");
-  }
-});
-
-/* GET ONE FILE - ADMIN */
-app.get("/api/admin/files/:id", auth, async (req, res) => {
-  try {
-    const result = await pool.query(
-      "SELECT id, share_token, data FROM files WHERE id = $1",
-      [req.params.id]
-    );
-
-    if (!result.rows.length) {
-      return sendError(res, 404, "File not found");
-    }
-
-    res.json(makeFile(result.rows[0]));
-  } catch (err) {
-    sendError(res, 500, "Could not load file");
-  }
-});
-
-/* EDIT FILE */
-app.put("/api/admin/files/:id", auth, async (req, res) => {
-  try {
-    const result = await pool.query(
-      "SELECT id, share_token, data FROM files WHERE id = $1",
-      [req.params.id]
-    );
-
-    if (!result.rows.length) {
-      return sendError(res, 404, "File not found");
-    }
-
-    const oldFile = makeFile(result.rows[0]);
-    const b = req.body || {};
-
-    if (b.links !== undefined && !validMegaLinks(b.links)) {
-      return sendError(res, 400, "Valid MEGA link is required");
-    }
-
-    const updated = {
-      ...oldFile,
-      ...b,
-      id: undefined,
-      share_token: undefined,
-      storage_provider: "MEGA"
-    };
-
-    const saved = await pool.query(
-      "UPDATE files SET data = $1 WHERE id = $2 RETURNING id, share_token, data",
-      [updated, req.params.id]
-    );
-
-    res.json(makeFile(saved.rows[0]));
-  } catch (err) {
-    sendError(res, 500, "Could not update file");
-  }
-});
-
-/* DELETE FILE */
-app.delete("/api/admin/files/:id", auth, async (req, res) => {
-  try {
-    const result = await pool.query(
-      "DELETE FROM files WHERE id = $1",
-      [req.params.id]
-    );
-
-    if (!result.rowCount) {
-      return sendError(res, 404, "File not found");
-    }
-
-    res.json({ success: true });
-  } catch (err) {
-    sendError(res, 500, "Could not delete file");
-  }
-});
-
-/* PUBLIC SHARE / DOWNLOAD PAGE */
-app.get("/api/public/files/:id", async (req, res) => {
-  try {
-    const result = await pool.query(
-      "SELECT id, share_token, data FROM files WHERE share_token = $1",
-      [req.params.id]
-    );
-
-    if (!result.rows.length) {
-      return sendError(res, 404, "File not found");
-    }
-
-    res.json(makeFile(result.rows[0]));
-  } catch (err) {
-    sendError(res, 500, "Could not load public file");
-  }
-});
-
-/* NOT FOUND */
-app.use((req, res) => {
-  sendError(res, 404, "API route not found");
-});
-
-/* START SERVER */
-async function start() {
-  if (!process.env.DATABASE_URL || !JWT_SECRET ||
-      !ADMIN_EMAIL || !ADMIN_PASSWORD) {
-    throw new Error("Missing required environment variables");
+async function getMegaStorage() {
+  if (!process.env.MEGA_EMAIL || !process.env.MEGA_PASSWORD) {
+    throw new Error("MEGA credentials are not configured");
   }
 
-  await initDatabase();
-
-  app.listen(PORT, () => {
-    console.log("MaxFiles API running on port " + PORT);
+  const storage = new Storage({
+    email: process.env.MEGA_EMAIL,
+    password: process.env.MEGA_PASSWORD
   });
+
+  await storage.ready;
+  return storage;
 }
 
-start().catch(err => {
-  console.error("Server startup failed:", err.message);
-  process.exit(1);
+// ---------- UPLOAD CONFIG ----------
+
+const upload = multer({
+  dest: TEMP_DIR,
+  limits: {
+    fileSize: Number(process.env.MAX_UPLOAD_MB || 500) * 1024 * 1024
+  }
+});
+
+// ---------- ADMIN UPLOAD TO MEGA ----------
+
+app.post(
+  "/api/admin/upload",
+  auth,
+  upload.single("file"),
+  async (req, res) => {
+    if (!req.file) {
+      return res.status(400).json({ error: "Select a file first" });
+    }
+
+    try {
+      const storage = await getMegaStorage();
+      const fileName = safeName(req.file.originalname);
+
+      const uploadStream = storage.upload({
+        name: fileName,
+        size: req.file.size
+      });
+
+      const [megaFile] = await Promise.all([
+        uploadStream.complete,
+        pipeline(
+          fs.createReadStream(req.file.path),
+          uploadStream
+        )
+      ]);
+
+      const shareLink = await megaFile.link();
+
+      if (!validMegaLink(shareLink)) {
+        throw new Error("MEGA returned an invalid share link");
+      }
+
+      const record = {
+        id: Date.now(),
+        file_name: fileName,
+        file_size: req.file.size,
+        file_type: req.file.mimetype || "application/octet-stream",
+        file_format: path.extname(fileName).slice(1).toUpperCase(),
+        links: [{
+          provider: "MEGA",
+          source_url: shareLink,
+          download_url: shareLink
+        }],
+        storage_provider: "MEGA",
+        mega_file_id: megaFile.nodeId || null,
+        share_token: crypto.randomUUID(),
+        upload_status: "completed",
+        description: String(req.body.description || "").slice(0, 500),
+        category: String(req.body.category || "Movie"),
+        series: String(req.body.series || ""),
+        sub_category: String(req.body.sub_category || ""),
+        language: String(req.body.language || "Hindi"),
+        quality: String(req.body.quality || ""),
+        season: String(req.body.season || ""),
+        episode: String(req.body.episode || ""),
+        season_zip: req.body.season_zip === "true",
+        created_at: new Date().toISOString()
+      };
+
+      files.unshift(record);
+      saveFiles();
+
+      res.status(201).json({
+        success: true,
+        file: publicFile(record),
+        download_url: shareLink
+      });
+
+    } catch (error) {
+      console.error("MEGA upload error:", error.message);
+      res.status(500).json({ error: "Upload failed: " + error.message });
+    } finally {
+      fs.promises.unlink(req.file.path).catch(() => {});
+    }
+  }
+);
+
+// ---------- SAVE FILE DETAILS ----------
+
+app.post("/api/admin/files", auth, (req, res) => {
+  const b = req.body || {};
+  const links = Array.isArray(b.links) ? b.links : [];
+
+  if (!b.file_name || !links.length) {
+    return res.status(400).json({ error: "File name and MEGA link required" });
+  }
+
+  if (!links.every(l =>
+    l.provider === "MEGA" &&
+    validMegaLink(l.source_url)
+  )) {
+    return res.status(400).json({ error: "Invalid MEGA link" });
+  }
+
+  const record = {
+    ...b,
+    id: Date.now(),
+    file_name: safeName(b.file_name),
+    share_token: crypto.randomUUID(),
+    storage_provider: "MEGA",
+    upload_status: "completed",
+    created_at: b.created_at || new Date().toISOString()
+  };
+
+  files.unshift(record);
+  saveFiles();
+
+  res.status(201).json(record);
+});
+
+// ---------- ADMIN FILES ----------
+
+app.get("/api/admin/files", auth, (req, res) => {
+  res.json(files.map(publicFile));
+});
+
+app.get("/api/admin/files/:id", auth, (req, res) => {
+  const file = files.find(f => String(f.id) === req.params.id);
+
+  if (!file) {
+    return res.status(404).json({ error: "File not found" });
+  }
+
+  res.json(publicFile(file));
+});
+
+app.put("/api/admin/files/:id", auth, (req, res) => {
+  const file = files.find(f => String(f.id) === req.params.id);
+
+  if (!file) {
+    return res.status(404).json({ error: "File not found" });
+  }
+
+  const b = req.body || {};
+
+  if (b.links) {
+    if (!Array.isArray(b.links) || !b.links.every(l =>
+      l.provider === "MEGA" && validMegaLink(l.source_url)
+    )) {
+      return res.status(400).json({ error: "Invalid MEGA link" });
+    }
+  }
+
+  Object.assign(file, b, {
+    id: file.id,
+    share_token: file.share_token
+  });
+
+  saveFiles();
+  res.json(publicFile(file));
+});
+
+app.delete("/api/admin/files/:id", auth, (req, res) => {
+  const index = files.findIndex(
+    f => String(f.id) === req.params.id
+  );
+
+  if (index === -1) {
+    return res.status(404).json({ error: "File not found" });
+  }
+
+  files.splice(index, 1);
+  saveFiles();
+
+  res.json({ success: true });
+});
+
+// ---------- DASHBOARD ----------
+
+app.get("/api/admin/dashboard", auth, (req, res) => {
+  res.json({
+    total_files: files.length,
+    storage_records: files.length,
+    connected: 1,
+    success: files.filter(f => f.upload_status === "completed").length,
+    failed: files.filter(f => f.upload_status === "failed").length,
+    recent: files.slice(0, 5).map(publicFile)
+  });
+});
+
+app.get("/api/admin/storage", auth, (req, res) => {
+  res.json([{
+    provider: "MEGA",
+    status: process.env.MEGA_EMAIL ? "link" : "unavailable",
+    note: "MEGA Cloud Storage"
+  }]);
+});
+
+// ---------- PUBLIC FILE API ----------
+
+app.get("/api/public/files/:id", (req, res) => {
+  const file = files.find(
+    f => f.share_token === req.params.id
+  );
+
+  if (!file || file.sharing_disabled) {
+    return res.status(404).json({ error: "File not found" });
+  }
+
+  res.json(publicFile(file));
+});
+
+// ---------- HEALTH CHECK ----------
+
+app.get("/", (req, res) => {
+  res.send("MaxFiles JSON + MEGA Backend is running");
+});
+
+app.get("/api/health", (req, res) => {
+  res.json({
+    status: "ok",
+    database: "JSON",
+    storage: "MEGA"
+  });
+});
+
+// ---------- ERROR HANDLER ----------
+
+app.use((err, req, res, next) => {
+  console.error(err.message);
+
+  if (err.code === "LIMIT_FILE_SIZE") {
+    return res.status(413).json({ error: "File is too large" });
+  }
+
+  res.status(500).json({ error: "Server error" });
+});
+
+app.listen(PORT, () => {
+  console.log("MaxFiles Backend running on port " + PORT);
 });
